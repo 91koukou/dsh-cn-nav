@@ -93,6 +93,8 @@ window.__ModuleLoader__.load({
     const USAGE_ROUTE = '/dsh-cn-nav/usage'
     const NEWS_ROUTE = '/dsh-cn-nav/news'
     const NOTICE_ROUTE = '/dsh-cn-nav/notice'
+    const ACCOUNT_ROUTE = '/dsh-cn-nav/account'
+    const MODELS_ROUTE = '/dsh-cn-nav/models'
 
     // ─── 开屏行为配置 ───────────────────────────────────────────────────────
     // 主视觉与点击链接在【设置 → ds概念版】里改（本地持久化）。
@@ -579,6 +581,13 @@ window.__ModuleLoader__.load({
         meBalance: '账户余额',
         meUpdated: '更新于',
         meNotSignedIn: '未登录',
+        meRefreshAccount: '刷新账号',
+        chartBars: '每日消耗',
+        chartTrend: '消耗趋势',
+        chartModels: '模型用量占比',
+        chartPending: '统计中…',
+        chartNoModels: '暂无模型用量',
+        chartOther: '其他',
         meToday: '今天',
         meTodayUsed: '今日已用',
         meTodayEstimate: '本地估算',
@@ -703,6 +712,13 @@ window.__ModuleLoader__.load({
         meBalance: 'Balance',
         meUpdated: 'Updated',
         meNotSignedIn: 'Not signed in',
+        meRefreshAccount: 'Refresh account',
+        chartBars: 'Daily spend',
+        chartTrend: 'Trend',
+        chartModels: 'Model share',
+        chartPending: 'Crunching…',
+        chartNoModels: 'No model usage yet',
+        chartOther: 'Other',
         meToday: 'Today',
         meTodayUsed: 'Used today',
         meTodayEstimate: 'local est.',
@@ -1142,11 +1158,14 @@ window.__ModuleLoader__.load({
     }
 
     // ─── 状态：当前面板 ─────────────────────────────────────────────────────
-    // 宿主没有「读当前面板」的 API，也没有面板切换事件，所以由本插件自己的
-    // 面板挂载状态反推：都没挂载就认为停在会话上（或停在宿主的某个面板上）。
+    // 0.3.0 起有权威来源：layout.panelInfo（activePanelId，null = AI助手）。
+    // plugins / schedules 这类宿主面板也走同一个 keyed 槽位，所以能一眼分清
+    // 「宿主面板」和「会话」；拿不到 panelInfo 的旧版宿主才退回挂载计数。
     const panelCounts = { home: 0, video: 0, profile: 0 }
     let activePanel = 'conversation'
-    /** 用户从首页快捷入口跳到了宿主自己的面板（plugins / schedules）。 */
+    /** panelInfo 可用时，下面的挂载计数启发式不再参与判断。 */
+    let layoutPanelKnown = false
+    /** 旧版宿主没有 panelInfo 时的兜底：从首页快捷入口跳到宿主面板。 */
     let externalPanel = false
     /** 「开机进首页」只做一次。 */
     let bootedHome = false
@@ -1162,7 +1181,43 @@ window.__ModuleLoader__.load({
       })
     }
 
+    /** 把 layout 的 activePanelId 翻译成内部面板名。 */
+    function panelFromLayoutId(id) {
+      if (id === null || id === undefined) return 'conversation'
+      if (id === PANEL_HOME) return 'home'
+      if (id === PANEL_VIDEO) return 'video'
+      if (id === PANEL_PROFILE) return 'profile'
+      // plugins / schedules / 任何宿主自己的面板：都算「特殊页面」，
+      // 四个 Tab 一个都不高亮。
+      return 'external'
+    }
+
+    function setActivePanel(next) {
+      if (next === activePanel) return
+      const previous = activePanel
+      activePanel = next
+      emitPanel()
+      // 弹窗只在「AI助手 / 首页」这两个界面生效：
+      //   · 切进这两个界面时掷一次概率
+      //   · 切到短视频 / 个人 / 特殊页面时立刻把正在显示的弹窗收掉
+      if (next === 'video' || next === 'profile' || next === 'external') {
+        if (popupVisible) setPopupVisible(false)
+        return
+      }
+      if (next === 'home' || next === 'conversation') {
+        if (previous !== next) maybeShowPopup()
+      }
+    }
+
+    /** layout.panelInfo 的订阅回调。 */
+    function applyLayoutPanelId(id) {
+      layoutPanelKnown = true
+      setActivePanel(panelFromLayoutId(id))
+    }
+
+    /** 没有 panelInfo 时的兜底：按本插件面板的挂载状态反推。 */
     function recomputeActivePanel() {
+      if (layoutPanelKnown) return
       if (panelCounts.home + panelCounts.video + panelCounts.profile > 0) externalPanel = false
       const next =
         panelCounts.profile > 0
@@ -1174,20 +1229,7 @@ window.__ModuleLoader__.load({
               : externalPanel
                 ? 'external'
                 : 'conversation'
-      if (next === activePanel) return
-      const previous = activePanel
-      activePanel = next
-      emitPanel()
-      // 弹窗只在「AI助手 / 首页」这两个界面生效：
-      //   · 切进这两个界面时掷一次概率
-      //   · 切到短视频 / 个人时立刻把正在显示的弹窗收掉（不留在别的界面上）
-      if (next === 'video' || next === 'profile') {
-        if (popupVisible) setPopupVisible(false)
-        return
-      }
-      if (next === 'home' || next === 'conversation') {
-        if (previous !== next) maybeShowPopup()
-      }
+      setActivePanel(next)
     }
 
     function subscribePanel(fn) {
@@ -1816,8 +1858,112 @@ window.__ModuleLoader__.load({
       return [state, load]
     }
 
-    function useNews() {
+    /**
+     * 账号资料（昵称 / 头像）：独立接口，支持自动刷新与手动刷新。
+     * 页面挂载时拉一次，之后每 60 秒自动刷一次；窗口重新聚焦时也刷一次。
+     */
+    function useAccountInfo() {
+      const [state, setState] = useState({ status: 'loading', data: null, at: 0, busy: false })
+      const aliveRef = useRef(true)
+
+      const load = useCallback((force) => {
+        if (typeof fetch !== 'function') return
+        setState((prev) => ({ ...prev, busy: true }))
+        try {
+          fetch(ACCOUNT_ROUTE + (force === true ? '?force=1' : ''), {
+            headers: { Accept: 'application/json' },
+            cache: 'no-store'
+          })
+            .then((res) => {
+              if (!res || !res.ok) throw new Error('HTTP ' + (res ? res.status : '??'))
+              return res.json()
+            })
+            .then((data) => {
+              if (!aliveRef.current) return
+              if (data && data.ok && data.account) {
+                setState({ status: 'ok', data: data.account, at: Date.now(), busy: false })
+              } else {
+                setState((prev) => ({ ...prev, status: prev.data ? 'ok' : 'error', busy: false }))
+              }
+            })
+            .catch(() => {
+              if (!aliveRef.current) return
+              // 失败保持上一次读到的账号，不清空
+              setState((prev) => ({ ...prev, busy: false }))
+            })
+        } catch (error) {
+          setState((prev) => ({ ...prev, busy: false }))
+        }
+      }, [])
+
+      useEffect(() => {
+        aliveRef.current = true
+        load(false)
+        const timer = setInterval(() => load(true), 60000)
+        const onFocus = () => load(true)
+        window.addEventListener('focus', onFocus)
+        return () => {
+          aliveRef.current = false
+          clearInterval(timer)
+          window.removeEventListener('focus', onFocus)
+        }
+      }, [load])
+
+      return [state, load]
+    }
+
+    /** 近 7 天模型用量（Host 从会话日志聚合），5 分钟缓存，页面开着时自动续刷。 */
+    function useModelUsage() {
       const [state, setState] = useState({ status: 'loading', data: null, error: '' })
+      const aliveRef = useRef(true)
+
+      const load = useCallback((force) => {
+        if (typeof fetch !== 'function') return
+        setState((prev) => ({ status: 'loading', data: prev.data, error: '' }))
+        try {
+          fetch(MODELS_ROUTE + (force === true ? '?force=1' : ''), {
+            headers: { Accept: 'application/json' },
+            cache: 'no-store'
+          })
+            .then((res) => {
+              if (!res || !res.ok) throw new Error('HTTP ' + (res ? res.status : '??'))
+              return res.json()
+            })
+            .then((data) => {
+              if (!aliveRef.current) return
+              setState({ status: data && data.ok ? 'ok' : 'empty', data, error: '' })
+            })
+            .catch((error) => {
+              if (!aliveRef.current) return
+              setState((prev) => ({
+                status: prev.data ? 'ok' : 'error',
+                data: prev.data,
+                error: String((error && error.message) || error).slice(0, 160)
+              }))
+            })
+        } catch (error) {
+          setState((prev) => ({
+            status: prev.data ? 'ok' : 'error',
+            data: prev.data,
+            error: String((error && error.message) || error).slice(0, 160)
+          }))
+        }
+      }, [])
+
+      useEffect(() => {
+        aliveRef.current = true
+        load(false)
+        const timer = setInterval(() => load(false), 5 * 60 * 1000)
+        return () => {
+          aliveRef.current = false
+          clearInterval(timer)
+        }
+      }, [load])
+
+      return [state, load]
+    }
+
+    function useNews() {      const [state, setState] = useState({ status: 'loading', data: null, error: '' })
       const aliveRef = useRef(true)
 
       const load = useCallback((force) => {
@@ -1949,24 +2095,67 @@ window.__ModuleLoader__.load({
       return state
     }
 
-    /** SessionListState → 排好序的轻量数组。 */
-    function flattenSessions(listState) {
+    /**
+     * 归档集合。0.3.0 起 SessionSummary 上没有 archived 字段了，归档状态在
+     * workspaces.list 的 archivedSessionIds 里（数组）。旧版没有这个服务时返回 null。
+     */
+    function useArchivedIds() {
+      const [archived, setArchived] = useState(null)
+
+      useEffect(() => {
+        let source = null
+        try {
+          const workspaces = pluginCtx === null ? null : pluginCtx.get('workspaces')
+          source = workspaces && workspaces.list ? workspaces.list : null
+        } catch (error) {
+          source = null
+        }
+        if (source === null || typeof source.getSnapshot !== 'function') return undefined
+        const read = () => {
+          try {
+            const snapshot = source.getSnapshot()
+            setArchived(snapshot && snapshot.archivedSessionIds ? snapshot.archivedSessionIds : null)
+          } catch (error) {
+            /* 保持上一次 */
+          }
+        }
+        read()
+        const unsubscribe = typeof source.subscribe === 'function' ? source.subscribe(read) : null
+        return () => {
+          try {
+            if (typeof unsubscribe === 'function') unsubscribe()
+          } catch (error) {
+            /* noop */
+          }
+        }
+      }, [])
+
+      return archived
+    }
+
+    /** SessionListState → 排好序的轻量数组（跳过归档 / 子会话 / 侧对话）。 */
+    function flattenSessions(listState, archivedIds) {
       if (!listState || !Array.isArray(listState.ids)) return []
       const byId = listState.byId || {}
+      const archivedSet =
+        archivedIds && typeof archivedIds.has === 'function'
+          ? archivedIds
+          : new Set(Array.isArray(archivedIds) ? archivedIds : [])
       const out = []
       for (const id of listState.ids) {
         const summary = byId[id] || {}
+        if (archivedSet.has(id) || summary.archived === true) continue
+        if (summary.origin === 'subagent' || summary.origin === 'side') continue
         out.push({
           id,
-          title: summary.title || summary.name || String(id).slice(-8),
+          title: summary.title || summary.displayTitle || summary.name || String(id).slice(-8),
           updatedAt: Number(
             summary.updatedAt || summary.lastActiveAt || summary.lastMessageAt || summary.createdAt || 0
-          ),
-          archived: summary.archived === true
+          )
         })
       }
       out.sort((a, b) => b.updatedAt - a.updatedAt)
-      return out.filter((item) => item.archived !== true)
+      return out
     }
 
     // ─── 首页 ───────────────────────────────────────────────────────────────
@@ -1975,10 +2164,11 @@ window.__ModuleLoader__.load({
       const [news, reloadNews] = useNews()
       const [homeNotice, reloadNotice] = useHomeNotice()
       const listState = useSessionList()
+      const archivedIds = useArchivedIds()
       const [dismissed, setDismissed] = useState(readNoticeDismissed)
       const [usage] = useUsage()
       const accountName =
-        usage.status === 'ok' && usage.data && usage.data.account && typeof usage.data.account.name === 'string'
+        usage.data && usage.data.account && typeof usage.data.account.name === 'string'
           ? usage.data.account.name.trim()
           : ''
       /** 优先登录账号名，其次配置名，都没有就只写「你好」。 */
@@ -1993,7 +2183,7 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
-      const sessions = flattenSessions(listState).slice(0, 12)
+      const sessions = flattenSessions(listState, archivedIds).slice(0, 12)
 
       // 会话与广告混排：每 3 条会话后插一条广告。广告行走的是同一套 .cnn-sessions__item，
       // 看起来就是一张会话卡，区别只有底部那个极淡的「广告创意」。
@@ -2304,6 +2494,14 @@ window.__ModuleLoader__.load({
     function ProfilePanel() {
       const theme = useScheme()
       const [usage, reload] = useUsage()
+      const [accountState, refreshAccount] = useAccountInfo()
+      const [models, reloadModels] = useModelUsage()
+      /** 一次性刷新：余额 + 账号 + 模型用量。 */
+      const refreshAll = useCallback(() => {
+        reload(true)
+        refreshAccount(true)
+        reloadModels(true)
+      }, [reload, refreshAccount, reloadModels])
       /** 账号头像加载失败（CSP / 401 / 网络）时的兜底开关。 */
       const [avatarFailed, setAvatarFailed] = useState(false)
       const [refundOpen, setRefundOpen] = useState(false)
@@ -2332,14 +2530,16 @@ window.__ModuleLoader__.load({
 
       const data = usage.data
       const ready = usage.status === 'ok' && !!data && data.ok === true
+      // 账号资料独立于余额是否存在：优先用账号接口的最新结果，其次用 usage 里附带的那份。
+      const account =
+        accountState.data || (data && data.account && typeof data.account === 'object' ? data.account : null)
       const currency = (ready && data.currency) || 'CNY'
       const money = (value) => fmtMoney(value, currency)
       const last7 = ready && Array.isArray(data.last7) ? data.last7 : []
       const maxBar = last7.reduce((max, row) => Math.max(max, typeof row.amount === 'number' ? row.amount : 0), 0)
 
       /** 账号头像：取得到就显示图片，取不到/加载失败就用人头剪影。 */
-      const avatarUrl =
-        ready && data.account && typeof data.account.avatarUrl === 'string' ? data.account.avatarUrl : ''
+      const avatarUrl = account && typeof account.avatarUrl === 'string' ? account.avatarUrl : ''
       const showAvatarImg = avatarUrl !== '' && !avatarFailed
       useEffect(() => {
         setAvatarFailed(false)
@@ -2358,8 +2558,7 @@ window.__ModuleLoader__.load({
 
       /** 优先登录账号名，其次配置名，最后「未登录」。 */
       const nameOf = () => {
-        const fromAccount =
-          ready && data.account && typeof data.account.name === 'string' ? data.account.name.trim() : ''
+        const fromAccount = account && typeof account.name === 'string' ? account.name.trim() : ''
         if (fromAccount !== '') return fromAccount
         const configured = String(PROFILE.name || '').trim()
         return configured === '' ? t('meNotSignedIn') : configured
@@ -2384,7 +2583,7 @@ window.__ModuleLoader__.load({
         ]),
         h(
           'button',
-          { className: 'cnn-hero__cta', key: 'cta', type: 'button', onClick: () => reload(true) },
+          { className: 'cnn-hero__cta', key: 'cta', type: 'button', onClick: refreshAll },
           t('meRefreshNow')
         )
       ])
@@ -2410,37 +2609,265 @@ window.__ModuleLoader__.load({
         !ready && usage.status !== 'loading'
           ? h('div', { className: 'cnn-alert', key: 'alert' }, [
               h('span', { className: 'cnn-alert__text', key: 't' }, statusText()),
-              h('button', { className: 'cnn-alert__btn', key: 'b', type: 'button', onClick: reload }, t('meRetry'))
+              h('button', { className: 'cnn-alert__btn', key: 'b', type: 'button', onClick: refreshAll }, t('meRetry'))
             ])
           : null
+
+      // ── 近 7 天图表：柱状 / 折线 / 模型占比 三份 + 每日明细
+      const chartAmount = (row) =>
+        typeof row.amount === 'number' && Number.isFinite(row.amount) ? row.amount : 0
+      const chartDayLabel = (row, index) =>
+        index === last7.length - 1
+          ? t('meToday')
+          : String(row.day || '').slice(8) || String(index + 1)
+
+      const barsEl = h('div', { className: 'cnn-chart__panel', key: 'bars' }, [
+        h('div', { className: 'cnn-chart__title', key: 't' }, t('chartBars')),
+        last7.length > 0
+          ? h(
+              'div',
+              { className: 'cnn-cbars', key: 'g' },
+              last7.map((row, index) => {
+                const amount = chartAmount(row)
+                const pct = maxBar > 0 ? Math.max(4, Math.round((amount / maxBar) * 100)) : 4
+                return h(
+                  'div',
+                  {
+                    className: 'cnn-cbar',
+                    key: row.day || index,
+                    title: String(row.day || '') + ' · ' + money(amount)
+                  },
+                  [
+                    h(
+                      'div',
+                      { className: 'cnn-cbar__track', key: 't' },
+                      h('div', { className: 'cnn-cbar__fill', key: 'f', style: { height: pct + '%' } })
+                    ),
+                    h('div', { className: 'cnn-cbar__label', key: 'l' }, chartDayLabel(row, index))
+                  ]
+                )
+              })
+            )
+          : h('p', { className: 'cnn-chart__empty', key: 'e' }, t('meNoData'))
+      ])
+
+      // 折线图：固定 220×84 的等比画布。不再用 preserveAspectRatio="none" ——
+      // 那会把圆点压成椭圆、线宽随斜率变形。现在带网格、面积渐变和每点悬停金额。
+      const linePts = last7.map((row, index) => {
+        const amount = chartAmount(row)
+        const x = 16 + index * (188 / Math.max(1, last7.length - 1))
+        const y = 68 - (maxBar > 0 ? (amount / maxBar) * 52 : 0)
+        return { x, y, amount, day: String(row.day || '') }
+      })
+      const linePath =
+        linePts.length > 0
+          ? linePts.map((p, i) => (i === 0 ? 'M' : 'L') + p.x.toFixed(1) + ' ' + p.y.toFixed(1)).join(' ')
+          : ''
+      const lineAreaPath =
+        linePts.length > 0
+          ? linePath +
+            ' L' + linePts[linePts.length - 1].x.toFixed(1) + ' 68' +
+            ' L' + linePts[0].x.toFixed(1) + ' 68 Z'
+          : ''
+      const lineEl = h('div', { className: 'cnn-chart__panel', key: 'line' }, [
+        h('div', { className: 'cnn-chart__title', key: 't' }, t('chartTrend')),
+        last7.length > 0
+          ? h('div', { className: 'cnn-line', key: 'g' }, [
+              h(
+                'svg',
+                {
+                  viewBox: '0 0 220 84',
+                  className: 'cnn-line__svg',
+                  key: 's',
+                  role: 'img',
+                  'aria-label': t('chartTrend')
+                },
+                [
+                  h('defs', { key: 'defs' }, [
+                    h(
+                      'linearGradient',
+                      { id: 'cnn-line-fill', key: 'grad', x1: '0', y1: '0', x2: '0', y2: '1' },
+                      [
+                        h('stop', { key: 'a', offset: '0', stopColor: 'var(--me-blue)', stopOpacity: 0.26 }),
+                        h('stop', { key: 'b', offset: '1', stopColor: 'var(--me-blue)', stopOpacity: 0 })
+                      ]
+                    )
+                  ]),
+                  h(
+                    'g',
+                    { key: 'grid', stroke: 'var(--me-line)', strokeWidth: 0.7, strokeOpacity: 0.85 },
+                    [
+                      h('line', { key: 0, x1: 16, y1: 16, x2: 204, y2: 16 }),
+                      h('line', { key: 1, x1: 16, y1: 42, x2: 204, y2: 42 }),
+                      h('line', { key: 2, x1: 16, y1: 68, x2: 204, y2: 68 })
+                    ]
+                  ),
+                  h('text', {
+                    key: 'max',
+                    x: 204,
+                    y: 11,
+                    textAnchor: 'end',
+                    fontSize: 8,
+                    fill: 'var(--me-sub)'
+                  }, money(maxBar)),
+                  h('path', { key: 'area', d: lineAreaPath, fill: 'url(#cnn-line-fill)' }),
+                  h('path', {
+                    key: 'line',
+                    d: linePath,
+                    fill: 'none',
+                    stroke: 'var(--me-blue)',
+                    strokeWidth: 2,
+                    strokeLinejoin: 'round',
+                    strokeLinecap: 'round'
+                  }),
+                  ...linePts.map((p, i) =>
+                    h('g', { key: 'p' + i }, [
+                      h('title', { key: 'tip' }, (p.day || '') + ' · ' + money(p.amount)),
+                      h('circle', {
+                        key: 'hit',
+                        cx: p.x.toFixed(1),
+                        cy: p.y.toFixed(1),
+                        r: 6,
+                        fill: 'transparent'
+                      }),
+                      h('circle', {
+                        key: 'dot',
+                        cx: p.x.toFixed(1),
+                        cy: p.y.toFixed(1),
+                        r: 2.5,
+                        fill: 'var(--me-card)',
+                        stroke: 'var(--me-blue)',
+                        strokeWidth: 1.8
+                      })
+                    ])
+                  )
+                ]
+              ),
+              h(
+                'div',
+                { className: 'cnn-line__labels', key: 'l' },
+                last7.map((row, index) => h('span', { key: index }, chartDayLabel(row, index)))
+              )
+            ])
+          : h('p', { className: 'cnn-chart__empty', key: 'e' }, t('meNoData'))
+      ])
+
+      // 饼图：最多 4 份，多出来的合并成「其他」
+      const pieColors = ['var(--me-blue)', '#12b981', '#f59e0b', '#8b5cf6', '#e5484d', '#9aa3b2']
+      const modelItems =
+        models.status === 'ok' && models.data && Array.isArray(models.data.items) ? models.data.items : []
+      const pieItems =
+        modelItems.length > 4
+          ? modelItems.slice(0, 3).concat([
+              {
+                model: '__other__',
+                tokens: modelItems.slice(3).reduce((sum, item) => sum + (Number(item.tokens) || 0), 0),
+                other: true
+              }
+            ])
+          : modelItems
+      const pieTotal = pieItems.reduce((sum, item) => sum + (Number(item.tokens) || 0), 0)
+      const pieSlices = []
+      let pieAcc = 0
+      pieItems.forEach((item, index) => {
+        const share = pieTotal > 0 ? (Number(item.tokens) || 0) / pieTotal : 0
+        if (share <= 0) {
+          pieAcc += share * 100
+          return
+        }
+        const length = Math.max(0.3, share * 100 - (pieItems.length > 1 ? 0.8 : 0))
+        pieSlices.push(
+          h('circle', {
+            key: 's' + index,
+            cx: 21,
+            cy: 21,
+            r: 15.9155,
+            fill: 'none',
+            stroke: pieColors[index % pieColors.length],
+            strokeWidth: 6,
+            strokeDasharray: length.toFixed(2) + ' ' + (100 - length).toFixed(2),
+            strokeDashoffset: (-pieAcc).toFixed(2),
+            transform: 'rotate(-90 21 21)'
+          })
+        )
+        pieAcc += share * 100
+      })
+      const pieEl = h('div', { className: 'cnn-chart__panel', key: 'pie' }, [
+        h('div', { className: 'cnn-chart__title', key: 't' }, t('chartModels')),
+        pieItems.length === 0
+          ? h(
+              'p',
+              { className: 'cnn-chart__empty', key: 'e' },
+              models.status === 'loading' ? t('chartPending') : t('chartNoModels')
+            )
+          : h('div', { className: 'cnn-pie', key: 'g' }, [
+              h('div', { className: 'cnn-pie__ring', key: 'r' }, [
+                h('svg', { viewBox: '0 0 42 42', className: 'cnn-pie__svg', key: 's', 'aria-hidden': 'true' }, [
+                  h('circle', {
+                    key: 'bg',
+                    cx: 21,
+                    cy: 21,
+                    r: 15.9155,
+                    fill: 'none',
+                    stroke: 'var(--me-soft)',
+                    strokeWidth: 6
+                  }),
+                  ...pieSlices
+                ])
+              ]),
+              h(
+                'div',
+                { className: 'cnn-pie__legend', key: 'l' },
+                pieItems.map((item, index) =>
+                  h(
+                    'div',
+                    { className: 'cnn-pie__item', key: index, title: item.other ? t('chartOther') : item.model },
+                    [
+                      h('span', {
+                        className: 'cnn-pie__dot',
+                        key: 'd',
+                        style: { background: pieColors[index % pieColors.length] }
+                      }),
+                      h('span', { className: 'cnn-pie__name', key: 'n' }, item.other ? t('chartOther') : item.model),
+                      h(
+                        'span',
+                        { className: 'cnn-pie__pct', key: 'p' },
+                        pieTotal > 0 ? (((Number(item.tokens) || 0) / pieTotal) * 100).toFixed(1) + '%' : '0%'
+                      )
+                    ]
+                  )
+                )
+              )
+            ])
+      ])
+
+      const dayRows = last7.map((row, index) =>
+        h('div', { className: 'cnn-day', key: row.day || index }, [
+          h('span', { className: 'cnn-day__date', key: 'd' }, String(row.day || '—')),
+          h('span', { className: 'cnn-day__bar', key: 'b' }, [
+            h('span', {
+              className: 'cnn-day__fill',
+              key: 'f',
+              style: {
+                width: (maxBar > 0 ? Math.max(2, Math.round((chartAmount(row) / maxBar) * 100)) : 0) + '%'
+              }
+            })
+          ]),
+          h(
+            'span',
+            { className: 'cnn-day__amount', key: 'a' },
+            typeof row.amount === 'number' ? money(row.amount) : '—'
+          )
+        ])
+      )
 
       const chart = h('section', { className: 'cnn-block', key: 'chart' }, [
         h('div', { className: 'cnn-block__head', key: 'h' }, [
           h('span', { className: 'cnn-block__title', key: 't' }, t('meLast7')),
           h('span', { className: 'cnn-block__value', key: 'v' }, ready ? money(data.last7Total) : '—')
         ]),
-        last7.length > 0
-          ? h(
-              'div',
-              { className: 'cnn-bars', key: 'bars' },
-              last7.map((row, index) => {
-                const amount = typeof row.amount === 'number' ? row.amount : 0
-                const pct = maxBar > 0 ? Math.max(3, Math.round((amount / maxBar) * 100)) : 3
-                return h('div', { className: 'cnn-bar', key: row.day || index }, [
-                  h(
-                    'div',
-                    { className: 'cnn-bar__track', key: 't' },
-                    h('div', { className: 'cnn-bar__fill', key: 'f', style: { height: pct + '%' } })
-                  ),
-                  h(
-                    'div',
-                    { className: 'cnn-bar__label', key: 'l' },
-                    index === last7.length - 1 ? t('meToday') : String(row.day || '').slice(5).replace('-', '/')
-                  )
-                ])
-              })
-            )
-          : h('p', { className: 'cnn-block__empty', key: 'e' }, t('meNoData'))
+        h('div', { className: 'cnn-charts', key: 'charts' }, [barsEl, lineEl, pieEl]),
+        h('div', { className: 'cnn-days', key: 'days' }, dayRows)
       ])
 
       const source = h('section', { className: 'cnn-block', key: 'source' }, [
@@ -2448,7 +2875,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'cnn-block__title', key: 't' }, t('meSourceTitle')),
           h(
             'button',
-            { className: 'cnn-home__mini', key: 'r', type: 'button', onClick: () => reload(true) },
+            { className: 'cnn-home__mini', key: 'r', type: 'button', onClick: refreshAll },
             t('meRefreshNow')
           )
         ]),
@@ -2514,7 +2941,37 @@ window.__ModuleLoader__.load({
                 h(VipBadge, { key: 'vip', tier: activeTier })
               ]),
               h('p', { className: 'cnn-me__sub', key: 'sub' }, t('profileSub'))
-            ])
+            ]),
+            // 账号信息手动刷新（自动刷新每 60 秒一次）
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'cnn-me__refresh' + (accountState.busy ? ' is-busy' : ''),
+                key: 'refresh',
+                title:
+                  t('meRefreshAccount') +
+                  (accountState.at > 0 ? ' · ' + t('meUpdated') + ' ' + fmtClock(accountState.at) : ''),
+                'aria-label': t('meRefreshAccount'),
+                onClick: () => refreshAccount(true)
+              },
+              h(
+                'svg',
+                {
+                  viewBox: '0 0 24 24',
+                  width: 16,
+                  height: 16,
+                  fill: 'none',
+                  stroke: 'currentColor',
+                  strokeWidth: 1.8,
+                  strokeLinecap: 'round',
+                  strokeLinejoin: 'round',
+                  'aria-hidden': 'true'
+                },
+                h('path', { d: 'M20.2 12a8.2 8.2 0 1 1-2.4-5.8' }),
+                h('path', { d: 'M20.2 4.6v4.6h-4.6' })
+              )
+            )
           ]),
           vipCard,
           hero,
@@ -3719,6 +4176,13 @@ window.__ModuleLoader__.load({
 
       // ── 个人页
       '.cnn-me__head{display:flex;align-items:center;gap:12px;}',
+      '.cnn-me__refresh{flex:0 0 auto;margin-left:auto;width:30px;height:30px;border-radius:9px;',
+      'display:inline-flex;align-items:center;justify-content:center;padding:0;cursor:pointer;',
+      'border:1px solid var(--me-line);background:var(--me-bg);color:var(--me-sub);}',
+      '.cnn-me__refresh:hover{color:var(--me-blue);border-color:var(--me-blue);}',
+      '.cnn-me__refresh.is-busy{pointer-events:none;opacity:.7;}',
+      '.cnn-me__refresh.is-busy svg{animation:cnn-spin 1s linear infinite;}',
+      '@keyframes cnn-spin{to{transform:rotate(360deg)}}',
       '.cnn-me__avatar{flex:0 0 auto;width:42px;height:42px;border-radius:14px;display:inline-flex;',
       'align-items:center;justify-content:center;font-size:19px;font-weight:700;color:#fff;',
       'background:linear-gradient(135deg,var(--me-blue-2),var(--me-blue));overflow:hidden;}',
@@ -3771,13 +4235,39 @@ window.__ModuleLoader__.load({
       '.cnn-block__title{font-size:12px;font-weight:600;color:var(--me-sub);}',
       '.cnn-block__value{font-size:14px;font-weight:700;font-variant-numeric:tabular-nums;}',
       '.cnn-block__empty{margin:0;font-size:12px;line-height:1.6;color:var(--me-sub);}',
-      '.cnn-bars{display:flex;align-items:flex-end;gap:6px;height:96px;}',
-      '.cnn-bar{flex:1 1 0;min-width:0;height:100%;display:flex;flex-direction:column;',
-      'justify-content:flex-end;gap:5px;}',
-      '.cnn-bar__track{flex:1 1 auto;display:flex;align-items:flex-end;border-radius:6px;',
+      '.cnn-cbars{display:flex;align-items:flex-end;gap:4px;height:84px;}',
+      '.cnn-cbar{flex:1 1 0;min-width:0;height:100%;display:flex;flex-direction:column;',
+      'justify-content:flex-end;gap:4px;}',
+      '.cnn-cbar__track{flex:1 1 auto;display:flex;align-items:flex-end;border-radius:5px;',
       'background:var(--me-soft);overflow:hidden;}',
-      '.cnn-bar__fill{width:100%;border-radius:6px;background:linear-gradient(180deg,var(--me-blue-2),var(--me-blue));}',
-      '.cnn-bar__label{flex:0 0 auto;text-align:center;font-size:10px;color:var(--me-sub);white-space:nowrap;}',
+      '.cnn-cbar__fill{width:100%;border-radius:5px;background:linear-gradient(180deg,var(--me-blue-2),var(--me-blue));}',
+      '.cnn-cbar__label{flex:0 0 auto;text-align:center;font-size:9px;line-height:1.2;color:var(--me-sub);white-space:nowrap;}',
+      // ── 三宫格图表
+      '.cnn-charts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:10px;}',
+      '.cnn-chart__panel{min-width:0;display:flex;flex-direction:column;gap:6px;}',
+      '.cnn-chart__title{font-size:11px;font-weight:600;color:var(--me-sub);}',
+      '.cnn-chart__empty{margin:0;padding:14px 0;font-size:10.5px;line-height:1.5;color:var(--me-sub);}',
+      '.cnn-line__svg{width:100%;height:auto;display:block;overflow:visible;}',
+      '.cnn-line__labels{display:flex;justify-content:space-between;padding:0 4%;font-size:9px;color:var(--me-sub);}',
+      '.cnn-pie{display:flex;align-items:center;gap:10px;min-height:86px;}',
+      '.cnn-pie__ring{flex:0 0 auto;width:78px;height:78px;}',
+      '.cnn-pie__svg{width:100%;height:100%;display:block;}',
+      '.cnn-pie__legend{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:4px;}',
+      '.cnn-pie__item{display:flex;align-items:center;gap:5px;min-width:0;font-size:10px;line-height:1.4;}',
+      '.cnn-pie__dot{flex:0 0 auto;width:7px;height:7px;border-radius:50%;}',
+      '.cnn-pie__name{flex:1 1 auto;min-width:0;color:var(--me-sub);white-space:nowrap;overflow:hidden;',
+      'text-overflow:ellipsis;}',
+      '.cnn-pie__pct{flex:0 0 auto;font-variant-numeric:tabular-nums;}',
+      // ── 每日明细
+      '.cnn-days{display:flex;flex-direction:column;gap:0;margin-top:12px;padding-top:6px;',
+      'border-top:1px solid var(--me-line);}',
+      '.cnn-day{display:flex;align-items:center;gap:8px;font-size:10.5px;line-height:1.9;color:var(--me-sub);}',
+      '.cnn-day__date{flex:0 0 auto;width:76px;font-variant-numeric:tabular-nums;}',
+      '.cnn-day__bar{flex:1 1 auto;height:5px;border-radius:3px;background:var(--me-soft);overflow:hidden;}',
+      '.cnn-day__fill{display:block;height:100%;border-radius:3px;',
+      'background:linear-gradient(90deg,var(--me-blue-2),var(--me-blue));}',
+      '.cnn-day__amount{flex:0 0 auto;width:56px;text-align:right;font-variant-numeric:tabular-nums;}',
+      '@media (max-width:900px){.cnn-charts{grid-template-columns:1fr;}}',
       '.cnn-src{display:flex;flex-direction:column;gap:6px;}',
       '.cnn-src__row{display:flex;align-items:baseline;gap:10px;font-size:11.5px;}',
       '.cnn-src__k{flex:0 0 auto;color:var(--me-sub);}',
@@ -4087,6 +4577,31 @@ window.__ModuleLoader__.load({
         read()
         if (typeof owner.on === 'function') {
           owner.effect(() => owner.on('theme/change', read), `${NS}: theme`)
+        }
+      })
+
+      // 当前主面板：layout.panelInfo（0.3.0 起可用）。null = 会话，
+      // 我们的三个 key = 对应 Tab，其余 key（plugins / schedules / …）= 特殊页面。
+      ctx.inject(['layout'], (owner) => {
+        let layout = null
+        try {
+          layout = owner.get('layout')
+        } catch (error) {
+          layout = null
+        }
+        const panelInfo = layout && layout.panelInfo
+        if (!panelInfo || typeof panelInfo.getSnapshot !== 'function') return
+        const read = () => {
+          try {
+            const snapshot = panelInfo.getSnapshot()
+            applyLayoutPanelId(snapshot ? snapshot.activePanelId : null)
+          } catch (error) {
+            /* 保持当前面板 */
+          }
+        }
+        read()
+        if (typeof panelInfo.subscribe === 'function') {
+          owner.effect(() => panelInfo.subscribe(read), `${NS}: panel info`)
         }
       })
 

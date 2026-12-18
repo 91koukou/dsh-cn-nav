@@ -22,7 +22,7 @@
 | 首页 | `main` 面板 `cn-home` | 欢迎卡 + **官方公告（自动同步）** + 直达最近会话的窗口。详见下节。 |
 | AI助手 | 官方 `conversation` 面板 | 就是原来的会话面板，标签改名为「AI助手」。 |
 | 短视频 | `main` 面板 `cn-shortvideo` | 内嵌 `https://www.bilibili.com/`（实测 B 站不禁止 iframe）。带刷新与「在浏览器打开」。 |
-| 个人中心 | `main` 面板 `cn-profile` | 蓝白配色的「我的」页：余额、今日已用、近 7 天柱状图、数据来源、关于。**不跳转任何官网**。 |
+| 个人中心 | `main` 面板 `cn-profile` | 蓝白配色的「我的」页：余额、今日已用、近 7 天三宫格图表（柱状 / 折线 / 模型占比）、每日明细、数据来源、关于。**不跳转任何官网**。 |
 | 开屏广告 | 渲染在 `shell.bottom` 内部 | 全屏浮层（`position:fixed`，视觉上满屏）。按 `cadence` 出现，默认每次启动一次、刷新不重复。 |
 | 弹窗广告 | 渲染在 `shell.bottom` 内部 | 每次进入 AI助手 有 25% 概率弹出居中卡片，关闭按钮在卡片下方独立一个。 |
 | 会话结束横幅 | 渲染在 `shell.bottom` 内部 | 每轮对话结束后按概率在顶部弹一条细横幅，12 秒自动收起、可手动关；**不挡操作、不推挤内容**。 |
@@ -78,9 +78,14 @@ const HOME_ADS = [
 > 广告卡只显示 `title`（这样才像会话标题），`desc` 放在 `title` 属性里做悬停提示。
 > **API 充值类广告不要写具体金额或单价** —— 官方政策会变，写死就是迟早过期的数字。
 
-**快捷入口**两个方框直接跳到宿主自己的 `plugins` / `schedules` 面板（`selectPanel`），
-所以点进去之后底部导航**不再高亮任何一格**——为此加了 `external` 这个中间态：
-它被快捷入口置位、被任意本插件面板的挂载清掉，底部指示器在该状态下隐藏。
+**当前面板由 `layout.panelInfo` 判定**（DSH 0.3.0 起）：`activePanelId` 为 `null` = AI助手，
+`cn-home` / `cn-shortvideo` / `cn-profile` = 本插件的三格，**其余任何 key（`plugins`、
+`schedules` 以及宿主以后新增的面板）都算「特殊页面」** —— 底部导航四格全不高亮、
+指示器隐藏。不再靠挂载状态去猜，所以从侧栏直接打开「插件」「定时任务」也不会误亮 AI助手。
+
+> 拿不到 `panelInfo` 的旧版宿主会退回挂载计数启发式（`external` 中间态由快捷入口置位）。
+
+**快捷入口**两个方框直接跳到宿主自己的 `plugins` / `schedules` 面板（`selectPanel`）。
 
 **公告**由 Host 半侧抓 `https://www.deepseek.com/news` 并解析（标题 / 日期 / 摘要 / 链接），
 缓存 10 分钟；点条目在新标签页打开原文；「刷新」带 `?force=1` 绕过缓存。
@@ -198,7 +203,38 @@ const NOTICES = [
 | 账户余额 | 最后一次观测的 `total_balance` |
 | 今日已用 | 当日 `debitUnits / 1e8` |
 | 今日充值 | 当日 `creditUnits / 1e8` |
-| 近 7 天 | 逐日 `debitUnits`，柱状图 + 合计 |
+| 近 7 天 | 逐日 `debitUnits`，三宫格图表 + 每日明细 |
+
+### 近 7 天图表（三宫格 + 每日明细）
+
+原来一整条 96px 高的柱状图在宽屏下每根柱子太宽，现在拆成三份等宽的图表 + 下方明细：
+
+| 面板 | 内容 |
+|---|---|
+| **每日消耗** | 7 天柱状图（`.cnn-cbar*`，每根柱子带 `title` 悬停显示日期 + 金额） |
+| **消耗趋势** | 7 天折线图：220×84 等比画布（**不用** `preserveAspectRatio="none"`，圆点不会被压扁、线宽不会随斜率变形），三条网格线 + 面积渐变 + 圆点（每个点悬停显示日期与金额）+ 顶部最高值 |
+| **模型用量占比** | 环形饼图 + 图例（模型名 + 百分比），最多 4 份，超出合并成「其他」 |
+| **每日明细** | 7 行日期 / 迷你条 / 金额（原来只有柱子，没有具体数字） |
+
+饼图数据来自 Host 的 `/dsh-cn-nav/models`：用 `sessionQuery.listSessions()` + `readSession(id)`
+遍历会话日志，按 `request/context` / `request/header.header.config.model` 归因模型、
+累计 `assistant/message.data.usage` 的 token（`totalTokens` 优先，否则四个分项相加）。
+**统计口径是「全部会话」（`scope: 'all'`）** —— 最近 7 天里往往只跑一个模型，
+按 7 天算只会得到一个 100% 的整圆，看不出「两种模型」的占比。
+4 路并发读取，扫一遍约 7-8 秒；Host 端缓存 15 分钟，启动 8 秒后台预计算、
+每 12 分钟后台续刷，所以页面请求基本直接命中缓存。
+拿不到 `sessionQuery` 时接口返回 `{ok:false, reason:'unavailable'}`，饼图位置显示「暂无模型用量」。
+
+> ⚠️ 这个饼图统计的是 **token 用量占比**，不是消费金额占比 —— 金额按模型拆分需要一张价格表，
+> 价格一变就是过期数据。token 数直接来自会话事件，不依赖价格。
+
+### 账号信息：自动刷新 + 手动刷新
+
+账号昵称/头像走独立的 `/dsh-cn-nav/account` 接口（`?force=1` 绕过 Host 缓存强刷）：
+
+- 个人页面板挂载时拉一次；**每 60 秒自动刷一次**；窗口重新聚焦时也会刷一次。
+- 头像旁边有一个**刷新按钮**（`.cnn-me__refresh`），点击强刷一次，悬停时显示上次更新时间。
+- 余额卡上的「立即刷新」现在会同时刷新余额、账号、模型用量三样（`refreshAll`）。
 
 观测时机：插件启动后 3 秒一次，之后每 5 分钟；打开个人页时若距上次观测超过 45 秒会补一次，
 点「立即刷新」走 `?force=1`。接口临时失败时返回账本里的旧数据并标 `stale`，
@@ -210,16 +246,16 @@ const NOTICES = [
 **没有 `DEEPSEEK_API_KEY` 时**：页面显示「还没配置 DEEPSEEK_API_KEY，去 DSH 设置里填」，
 导航栏、短视频、公告都不受影响。
 
-> **为什么没有「本机模型费用」**：那需要 token 级账目（桌宠是从会话事件按价格表推算的）。
-> 本插件只做余额差分，拿不到按模型的拆分，所以那一栏换成了「数据来源」。
-> 想要按模型统计，得接会话事件的 usage 字段 + 一张价格表，是另一个量级的活。
+> **为什么没有「本机模型费用」**：费用按模型拆分需要 token 级账目 + 一张价格表，
+> 价格一变就是过期数据。所以模型这一栏只统计 **token 用量占比**（来自会话事件，不依赖价格），
+> 不换算成金额。
 
 ### 改法
 
 - 布局与文案：`DICT` 里 `me*` 开头的键
 - 身份行：`PROFILE.name` / `PROFILE.version`（头像不再用文字，改为账号头像 / 剪影）
 - 功能列表：`PROFILE.rows`（`url` 为空字符串 = 原地展开「关于」）
-- 账本路径：`index.js` 的 `candidateFiles()`，默认 `$DSH_HOME/.dshw-usage.json`
+- 账本路径：`index.js` 的 `ledgerPath()`，默认 `$DSH_HOME/.dsh-cn-nav-usage.json`
 
 ---
 
@@ -678,7 +714,21 @@ dsh-cn-nav/
 
 1. **个人页无法内嵌** —— 对方 CSP 禁止，只能新标签页。
 2. **iframe 内是外部站点**，无法继承宿主主题（B 站自己的样式说了算）。
-3. **激活态是反推的** —— 宿主没有「读当前面板」的 API，也没有面板切换事件。
-   插件用自己两个面板的挂载状态反推：都没挂载就认为停在会话上。
-   因此切到官方的「插件」「定时任务」面板时，底部仍会高亮「会话」。
-4. 导航栏固定 56px 高，改 `.cnn-bar` 的 `height` 即可。
+3. 导航栏固定 56px 高，改 `.cnn-bar` 的 `height` 即可。
+4. **模型用量饼图要扫会话日志**，首次计算约 7 秒；Host 缓存 15 分钟、后台每 12 分钟续刷，
+   前几秒可能显示「统计中…」。会话很多时这段耗时会线性增长。
+5. 图表类名从 `.cnn-bar*` 改成了 `.cnn-cbar*` —— 原来和图表的柱子跟底部导航共用 `.cnn-bar`，
+   图表 CSS 写在后面会把导航栏的 `height` / `flex-direction` 覆盖掉。
+
+## 兼容性
+
+针对 **DSH 0.3.0-rc.2** 验证（`package.json` 的 `engines.dsh` 也是这个范围）。0.3.0 的几处变化：
+
+| 变化 | 处理 |
+|---|---|
+| 新增 `layout.panelInfo`（`activePanelId`） | 用它判定当前面板，特殊页面不再高亮 AI助手 |
+| `SessionSummary.archived` 移除，归档集合改在 `workspaces.list.archivedSessionIds` | 首页会话列表改读后者（并过滤 `subagent` / `side` 来源） |
+| `SessionSummary.displayTitle` 提供官方显示名 | 标题回退顺序改为 `title → displayTitle → name → id` |
+| 路由默认需要鉴权 | 路由显式声明 `auth: 'required'`（旧的 `requestRejection` 栅栏仍保留兜底） |
+| `deepseekAccount.getProfile()` 在凭证未就绪时可能返回 `null` | Host 端读不到时只缓存 20 秒并保留上次成功的名字；客户端不把「余额没取到」等同于「未登录」 |
+| 会话日志里带 `assistant/message.data.usage`（`TokenUsage`）与 `request/context.model` | 新增 `/dsh-cn-nav/models` 做按模型 token 汇总（全部会话口径） |

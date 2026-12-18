@@ -1,10 +1,13 @@
 /**
  * dsh-cn-nav — Host 半侧。
  *
- * 对外只提供两个同源只读接口（都过 connection.requestRejection 信任栅栏）：
+ * 对外只提供几个同源只读接口（路由声明 auth: 'required'，旧版宿主还过 requestRejection 栅栏）：
  *
- *   GET /dsh-cn-nav/usage   账户余额 + 今日/近 7 天消费（自建账本）
- *   GET /dsh-cn-nav/news    官方公告（抓 www.deepseek.com/news，10 分钟缓存）
+ *   GET /dsh-cn-nav/usage     账户余额 + 今日/近 7 天消费（自建账本）
+ *   GET /dsh-cn-nav/news      官方公告（抓 www.deepseek.com/news，10 分钟缓存）
+ *   GET /dsh-cn-nav/notice    官网首页公告条
+ *   GET /dsh-cn-nav/account   登录账号昵称 / 头像（支持 ?force=1 强刷）
+ *   GET /dsh-cn-nav/models    近 7 天按模型汇总的 token 用量（会话日志聚合，5 分钟缓存）
  *
  * 数据获取方式与 dsh-whale-widget 相同，但**完全独立**：不读它的任何文件、
  * 不依赖它是否安装。做法是：
@@ -25,6 +28,8 @@ const NS = 'dsh-cn-nav'
 const ROUTE_USAGE = '/dsh-cn-nav/usage'
 const ROUTE_NEWS = '/dsh-cn-nav/news'
 const ROUTE_NOTICE = '/dsh-cn-nav/notice'
+const ROUTE_ACCOUNT = '/dsh-cn-nav/account'
+const ROUTE_MODELS = '/dsh-cn-nav/models'
 
 /** 金额整数单位：1 元 = 1e8 units（与桌宠的 accounting 一致，纯属好用的精度）。 */
 const SCALE = 100000000
@@ -427,17 +432,42 @@ async function loadNews(force) {
 
 // ─────────────────────────────────────────────────────────── 账号昵称
 
-let accountCache = { at: 0, name: '', avatarUrl: '' }
+let accountCache = { at: 0, name: '', avatarUrl: '', ok: false }
 
-/** 读登录的 DeepSeek 账号昵称（没登录就返回空）。10 分钟缓存。 */
+/** 读到账号资料时的缓存时间。 */
+const ACCOUNT_TTL_MS = 10 * 60 * 1000
+/**
+ * 没读到时的重试间隔。以前失败也会缓存 10 分钟 —— 另一个设备刚启动时
+ * getProfile() 返回 null（会话/凭证还没就绪），就会整整 10 分钟显示「未登录」。
+ */
+const ACCOUNT_MISS_TTL_MS = 20 * 1000
+
+/**
+ * 读登录的 DeepSeek 账号昵称（没登录就返回空）。
+ * 成功缓存 10 分钟；读不到只缓存 20 秒，并且保留上一次成功的名字，避免闪成「未登录」。
+ */
 async function readAccountName(ctx, force) {
   const now = Date.now()
-  if (!force && accountCache.at > 0 && now - accountCache.at < 10 * 60 * 1000) return accountCache
+  const ttl = accountCache.ok ? ACCOUNT_TTL_MS : ACCOUNT_MISS_TTL_MS
+  if (!force && accountCache.at > 0 && now - accountCache.at < ttl) return accountCache
   try {
     const account = typeof ctx.get === 'function' ? ctx.get('deepseekAccount') : undefined
     if (!account || typeof account.getProfile !== 'function') {
       diag('account', 'service unavailable')
       return accountCache
+    }
+    // 先问一下登录状态：只有明确「未登录」才清空。这样读取失败就不会被误判成未登录。
+    try {
+      if (typeof account.getState === 'function') {
+        const state = await account.getState()
+        if (state && state.status === 'signed-out') {
+          accountCache = { at: now, name: '', avatarUrl: '', ok: true }
+          diag('account', 'signed-out')
+          return accountCache
+        }
+      }
+    } catch (error) {
+      /* 状态读失败就继续试着读 profile */
     }
     const client = {
       version: '1.0.0',
@@ -448,6 +478,7 @@ async function readAccountName(ctx, force) {
     if (profile && profile.status === 'ready' && profile.value) {
       accountCache = {
         at: now,
+        ok: true,
         name: typeof profile.value.name === 'string' ? profile.value.name : '',
         avatarUrl: typeof profile.value.avatarUrl === 'string' ? profile.value.avatarUrl : ''
       }
@@ -458,8 +489,158 @@ async function readAccountName(ctx, force) {
   } catch (error) {
     diag('account-failed', error)
   }
-  accountCache = { ...accountCache, at: now }
+  // 读不到：保留上一次成功的名字/头像，只把重试间隔缩短。
+  accountCache = { ...accountCache, at: now, ok: false }
   return accountCache
+}
+
+// ─────────────────────────────────────────────────────────── 近 7 天模型用量
+
+/** 模型用量按「全部会话」统计（7 天窗口里通常只有一个模型，看不出两种模型的占比）。 */
+const MODEL_SCOPE = 'all'
+/** 会话日志扫一遍要 7-8 秒，缓存 15 分钟、后台每 12 分钟续刷一次。 */
+const MODEL_TTL_MS = 15 * 60 * 1000
+let modelCache = { at: 0, items: null, scope: MODEL_SCOPE }
+let modelTask = null
+
+function usageTotal(usage) {
+  if (!usage || typeof usage !== 'object') return 0
+  if (typeof usage.totalTokens === 'number' && Number.isFinite(usage.totalTokens)) return usage.totalTokens
+  let sum = 0
+  for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']) {
+    const value = Number(usage[key])
+    if (Number.isFinite(value) && value > 0) sum += value
+  }
+  return sum
+}
+
+/**
+ * 扫一遍会话日志，按模型汇总累计 token 用量（全部会话）。
+ * 模型名来自 request/context（优先）或 request/header.header.config.model；
+ * 用量来自 assistant/message.data.usage。
+ */
+async function collectModelUsage(ctx) {
+  const startedAt = Date.now()
+  const query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined
+  if (!query || typeof query.listSessions !== 'function' || typeof query.readSession !== 'function') {
+    diag('models', 'sessionQuery unavailable')
+    return null
+  }
+  let records
+  try {
+    records = await query.listSessions()
+  } catch (error) {
+    diag('models', 'listSessions failed: ' + ((error && error.message) || error))
+    return null
+  }
+  const byModel = new Map()
+  let sessions = 0
+  let steps = 0
+  const ids = []
+  for (const record of Array.isArray(records) ? records : []) {
+    const header = record && record.header ? record.header : null
+    const id = header ? header.id : null
+    if (id) ids.push(id)
+  }
+  // 并发读会话日志（串行要 7-8 秒，4 路并发差不多能砍一半以上）
+  const CONCURRENCY = 4
+  const workers = []
+  for (let worker = 0; worker < Math.min(CONCURRENCY, ids.length); worker += 1) {
+    workers.push(
+      (async () => {
+        for (let index = worker; index < ids.length; index += CONCURRENCY) {
+          let snapshot
+          try {
+            snapshot = await query.readSession(ids[index])
+          } catch (error) {
+            continue
+          }
+          const events = snapshot && Array.isArray(snapshot.events) ? snapshot.events : []
+          if (events.length === 0) continue
+          sessions += 1
+          let model = ''
+          for (const event of events) {
+            if (!event || typeof event.type !== 'string') continue
+            if (event.type === 'request/context') {
+              const name = event.data && typeof event.data.model === 'string' ? event.data.model : ''
+              if (name !== '') model = name
+              continue
+            }
+            if (event.type === 'request/header') {
+              const config = event.data && event.data.header && event.data.header.config
+              const name = config && typeof config.model === 'string' ? config.model : ''
+              if (name !== '') model = name
+              continue
+            }
+            if (event.type !== 'assistant/message') continue
+            const total = usageTotal(event.data && event.data.usage)
+            if (!(total > 0)) continue
+            const key = model === '' ? 'unknown' : model
+            byModel.set(key, (byModel.get(key) || 0) + total)
+            steps += 1
+          }
+        }
+      })()
+    )
+  }
+  await Promise.all(workers)
+  const items = Array.from(byModel.entries())
+    .map(([model, tokens]) => ({ model, tokens }))
+    .sort((a, b) => b.tokens - a.tokens)
+  diag(
+    'models',
+    'sessions=' + sessions + ' steps=' + steps + ' models=' + items.length +
+      ' ms=' + (Date.now() - startedAt) +
+      ' top=' + (items[0] ? items[0].model : '-')
+  )
+  return { items, scope: MODEL_SCOPE }
+}
+
+async function loadModelUsage(ctx, force) {
+  if (!force && modelCache.items !== null && Date.now() - modelCache.at < MODEL_TTL_MS) return modelCache
+  if (modelTask === null) {
+    modelTask = (async () => {
+      try {
+        const result = await collectModelUsage(ctx)
+        if (result !== null) modelCache = { at: Date.now(), items: result.items, scope: result.scope }
+      } catch (error) {
+        diag('models', 'failed: ' + ((error && error.message) || error))
+      } finally {
+        modelTask = null
+      }
+    })()
+  }
+  try {
+    await modelTask
+  } catch (error) {
+    /* 上面已经记过 */
+  }
+  return modelCache
+}
+
+async function modelsPayload(ctx, force) {
+  const cache = await loadModelUsage(ctx, force === true)
+  if (!cache || cache.items === null) {
+    return { ok: false, reason: 'unavailable', scope: MODEL_SCOPE }
+  }
+  let total = 0
+  for (const item of cache.items) total += item.tokens
+  return {
+    ok: true,
+    scope: cache.scope,
+    totalTokens: total,
+    fetchedAt: cache.at,
+    items: cache.items.map((item) => ({
+      model: item.model,
+      tokens: item.tokens,
+      share: total > 0 ? item.tokens / total : 0
+    }))
+  }
+}
+
+async function accountPayload(ctx, force) {
+  const account = await readAccountName(ctx, force === true)
+  return { ok: true, account: { name: account.name || '', avatarUrl: account.avatarUrl || '' } }
 }
 
 // ─────────────────────────────────────────────────────────── 首页公告条
@@ -571,6 +752,9 @@ function jsonRoute(ctx, routePath, produce) {
   return {
     kind: 'exact',
     path: routePath,
+    // 0.3.0 起路由自带鉴权策略；'required' = 必须通过连接认证（同源浏览器带 cookie）。
+    // 旧的 connection.requestRejection 在新版已移除，rejectCode 只是兜底。
+    auth: 'required',
     handler: async (req, res) => {
       const code = rejectCode(ctx, req)
       if (code !== 0) {
@@ -673,7 +857,23 @@ function registerRoutes(ctx, webServer) {
       })
     )
   )
-  diag('routes-registered', ROUTE_USAGE + ' ' + ROUTE_NEWS + ' ' + ROUTE_NOTICE)
+  disposers.push(
+    webServer.register(
+      jsonRoute(ctx, ROUTE_ACCOUNT, (req) => {
+        const url = String((req && req.url) || '')
+        return accountPayload(ctx, /[?&]force=1/.test(url))
+      })
+    )
+  )
+  disposers.push(
+    webServer.register(
+      jsonRoute(ctx, ROUTE_MODELS, (req) => {
+        const url = String((req && req.url) || '')
+        return modelsPayload(ctx, /[?&]force=1/.test(url))
+      })
+    )
+  )
+  diag('routes-registered', ROUTE_USAGE + ' ' + ROUTE_NEWS + ' ' + ROUTE_NOTICE + ' ' + ROUTE_ACCOUNT + ' ' + ROUTE_MODELS)
   return () => {
     while (disposers.length > 0) {
       const dispose = disposers.pop()
@@ -698,13 +898,23 @@ export function apply(ctx) {
       const accountTimer = setTimeout(() => {
         readAccountName(ctx, true).catch(() => {})
       }, 4500)
+      // 模型用量预计算：会话日志扫一遍要一两秒，提前在后台算好，个人页打开时就有数据。
+      const modelsTimer = setTimeout(() => {
+        modelsPayload(ctx, true).catch(() => {})
+      }, 8000)
       const pollTimer = setInterval(() => {
         observe(ctx, false).catch(() => {})
       }, POLL_MS)
+      // 模型用量后台续刷（TTL 15 分钟，12 分钟刷一次，页面请求基本都命中缓存）
+      const modelsRefresh = setInterval(() => {
+        modelsPayload(ctx, false).catch(() => {})
+      }, 12 * 60 * 1000)
       return () => {
         clearTimeout(startTimer)
         clearTimeout(accountTimer)
+        clearTimeout(modelsTimer)
         clearInterval(pollTimer)
+        clearInterval(modelsRefresh)
       }
     }
     if (typeof ctx.effect === 'function') {
